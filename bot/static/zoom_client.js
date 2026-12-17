@@ -31,7 +31,7 @@ function zoomError(prefix, e) {
 
 // Shown in diagnostics so "is the deployed bot actually running this code"
 // is answerable from the console instead of by archaeology on Render.
-const PAGE_BUILD = 'capture-66: a breakout room test that says whether this seat can make, open and close rooms';
+const PAGE_BUILD = 'capture-67: the class breakout rooms made to match the website rooms, from a host or co-host seat';
 
 // The most tiles the gallery may put on a page. Set by Python at join from
 // BOT_GALLERY_TILES; 25 is Zoom's ceiling for any single participant. It
@@ -1014,6 +1014,314 @@ window.zoomBreakoutTest = async (opts) => {
     if (i === 19) step('status after closing', false, { status: st });
   }
   out.done = 'finished';
+  return out;
+};
+
+/*
+ * THE CLASS'S BREAKOUT ROOMS, MADE TO MATCH THE WEBSITE'S (owner,
+ * 2026-12-17: "The point is the rooms on Zoom must always match the rooms
+ * on the website").
+ *
+ * The academy sends the rooms by name, each with the students the website
+ * put in it. From a host or co-host seat this gives Zoom's rooms those
+ * names, gives each student their room, opens the rooms when asked, and
+ * while they are open moves a student whose room changed. Anybody the
+ * academy did not name (a trainer, a Skills Lab Leader, a guest) is left
+ * where they are, and so is a student this seat cannot find for sure.
+ *
+ * A student is found by, in order: the Zoom identity this seat tied to them
+ * earlier tonight, which outlives Zoom giving everybody new ids when rooms
+ * open; a Zoom id the academy read from this bot's own notes; the student
+ * number in their Zoom name; their name exactly as written. A match that
+ * fits two people in Zoom places nobody.
+ *
+ * Zoom's SDK refuses to add a room while rooms are open, so the academy
+ * sends a few spare rooms with the first opening, numbered on from the
+ * last, and a room the website makes later already has its Zoom room.
+ *
+ * Three actions: look (read only, any seat), set, and close.
+ */
+const ROOMS_TIE = new Map();     // the academy's key for a student -> Zoom's userGUID
+const ROOMS_STEP_MS = 12000;     // Zoom's own calls wait up to 10 seconds for their answer
+const ROOMS_MANUAL = 2;          // the SDK's "assign manually" when making rooms
+
+function roomsGuid(u) {
+  return u ? String(u.userGUID || u.userGuid || u.participantUUID || '') : '';
+}
+
+function roomsNorm(s) {
+  return String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function roomsWithin(promise, ms) {
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((_, reject) => setTimeout(
+      () => reject(new Error(`Zoom did not answer within ${Math.round(ms / 1000)} seconds`)), ms))
+  ]);
+}
+
+function roomsSeat() {
+  let me = null;
+  try { me = client.getCurrentUser && client.getCurrentUser(); } catch (e) { me = null; }
+  return {
+    isHost: typeof client.isHost === 'function' ? !!client.isHost() : false,
+    isCoHost: typeof client.isCoHost === 'function' ? !!client.isCoHost() : false,
+    userId: me && me.userId !== undefined && me.userId !== null ? String(me.userId) : null,
+    guid: roomsGuid(me) || null
+  };
+}
+
+function roomsRead() {
+  let rooms = [];
+  let status = null;
+  try { rooms = (client.getBreakoutRoomList && client.getBreakoutRoomList()) || []; } catch (e) { rooms = []; }
+  try { status = client.getBreakoutRoomStatus(); } catch (e) { status = null; }
+  return { rooms, status: status === undefined ? null : status };
+}
+
+function roomsShape(all) {
+  return {
+    status: all.status,
+    open: BO_OPEN_STATUSES.includes(Number(all.status)),
+    rooms: all.rooms.map((r) => ({
+      name: r.name,
+      people: (r.attendeeList || []).map((a) => ({
+        userId: a.userId, name: a.displayName || '', inRoom: !!a.isInRoom
+      }))
+    }))
+  };
+}
+
+// Everybody Zoom lists for this seat, this seat left out, each with the
+// room Zoom has given them. A host or co-host sees every room whole.
+function roomsPeople(rooms, seat) {
+  const byKey = new Map();
+  const add = (u, room, inRoom) => {
+    if (!u) return;
+    const guid = roomsGuid(u);
+    if (seat && ((seat.guid && guid === seat.guid) || (seat.userId && String(u.userId) === seat.userId))) return;
+    const key = guid || `id:${u.userId}`;
+    const was = byKey.get(key) || {};
+    byKey.set(key, {
+      userId: u.userId !== undefined && u.userId !== null ? Number(u.userId) : was.userId,
+      name: String(u.displayName || u.userName || was.name || ''),
+      guid: guid || was.guid || null,
+      isHost: !!(u.isHost || was.isHost),
+      roomId: room ? room.roomId : (was.roomId || null),
+      roomName: room ? room.name : (was.roomName || null),
+      inRoom: room ? !!inRoom : !!was.inRoom
+    });
+  };
+  let roster = [];
+  try { roster = client.getAttendeeslist() || []; } catch (e) { roster = []; }
+  for (const u of roster) add(u, null, false);
+  for (const r of rooms) for (const a of (r.attendeeList || [])) add(a, r, a.isInRoom);
+  return [...byKey.values()];
+}
+
+// person: { key, userIds: [], number, name }, as the academy knows them.
+function roomsFind(person, people) {
+  const tied = person.key ? ROOMS_TIE.get(String(person.key)) : null;
+  if (tied) {
+    const hit = people.find((p) => p.guid === tied);
+    if (hit) return { who: hit, by: 'tied earlier tonight' };
+  }
+  const ids = (Array.isArray(person.userIds) ? person.userIds : []).map(String);
+  if (ids.length) {
+    const list = people.filter((p) => ids.includes(String(p.userId)));
+    if (list.length === 1) return { who: list[0], by: 'Zoom id from the attendance notes' };
+  }
+  const digits = String(person.number || '').replace(/\D/g, '');
+  if (digits.length >= 3) {
+    const re = new RegExp(`(^|\\D)${digits}($|\\D)`);
+    const list = people.filter((p) => re.test(p.name));
+    if (list.length === 1) return { who: list[0], by: 'student number' };
+    if (list.length > 1) return { who: null, why: 'two people in Zoom carry this student number' };
+  }
+  const name = roomsNorm(person.name);
+  if (name) {
+    const list = people.filter((p) => roomsNorm(p.name) === name);
+    if (list.length === 1) return { who: list[0], by: 'name' };
+    if (list.length > 1) return { who: null, why: 'two people in Zoom have this name' };
+  }
+  return { who: null, why: 'not found in Zoom' };
+}
+
+window.zoomRooms = async (opts) => {
+  const o = opts || {};
+  const action = String(o.action || 'look');
+  const steps = [];
+  const step = (name, ok, detail) => steps.push({ step: name, ok: !!ok, detail: detail === undefined ? null : detail });
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const out = { at: new Date().toISOString(), action, steps };
+  if (!client || typeof client.getBreakoutRoomStatus !== 'function') {
+    out.done = 'this page has no breakout rooms';
+    return out;
+  }
+  const seat = roomsSeat();
+  out.seat = { host: seat.isHost, coHost: seat.isCoHost };
+
+  if (action === 'look') {
+    Object.assign(out, roomsShape(roomsRead()));
+    try { out.myStatus = client.getUserStatus ? client.getUserStatus() : null; } catch (e) { out.myStatus = null; }
+    try {
+      const cur = client.getCurrentBreakoutRoom && client.getCurrentBreakoutRoom();
+      out.myRoom = cur ? (cur.name || cur.roomName || null) : null;
+    } catch (e) { out.myRoom = null; }
+    out.done = 'looked';
+    return out;
+  }
+
+  if (!seat.isHost && !seat.isCoHost) {
+    out.done = 'not host or co-host';
+    return out;
+  }
+
+  if (action === 'close') {
+    const before = roomsRead();
+    if (!BO_OPEN_STATUSES.includes(Number(before.status))) {
+      Object.assign(out, roomsShape(before));
+      out.done = 'already closed';
+      return out;
+    }
+    try { await roomsWithin(client.closeAllBreakoutRooms(), ROOMS_STEP_MS); step('close rooms', true); }
+    catch (e) { step('close rooms', false, boErr(e)); }
+    for (let i = 0; i < 90; i += 1) {
+      const st = roomsRead().status;
+      if (Number(st) !== 2 && Number(st) !== 3) break;
+      await wait(1000);
+    }
+    Object.assign(out, roomsShape(roomsRead()));
+    out.done = out.open ? 'still closing' : 'closed';
+    return out;
+  }
+
+  if (action !== 'set') {
+    out.done = 'unknown action';
+    return out;
+  }
+
+  const wanted = (Array.isArray(o.rooms) ? o.rooms : []).slice(0, 50).map((r) => ({
+    name: String((r && r.name) || '').trim().slice(0, 60),
+    people: (r && Array.isArray(r.people) ? r.people : []).slice(0, 40)
+  })).filter((r) => r.name);
+  const names = wanted.map((r) => r.name);
+  let all = roomsRead();
+  const wasOpen = BO_OPEN_STATUSES.includes(Number(all.status));
+
+  // Before the rooms open, Zoom's rooms are made to be exactly the website's,
+  // by name and in order. Once open, Zoom allows no new room, so the rooms
+  // stay as they are and a name Zoom does not have is said below.
+  if (!wasOpen && names.length) {
+    const have = all.rooms.map((r) => r.name);
+    const same = have.length === names.length && have.every((n, i) => n === names[i]);
+    if (!same) {
+      let maker = null;
+      try { maker = findRoomMaker(); } catch (e) { maker = null; }
+      if (!maker) {
+        step('find the call that makes rooms', false, 'not found on the page');
+        Object.assign(out, roomsShape(all));
+        out.done = 'could not make rooms';
+        return out;
+      }
+      const again = have.length > 0;
+      try {
+        const made = again ? await roomsWithin(maker.recreateRooms(names, ROOMS_MANUAL), ROOMS_STEP_MS)
+          : await roomsWithin(maker.createRooms(names, ROOMS_MANUAL), ROOMS_STEP_MS);
+        step(again ? 'make the rooms again' : 'make rooms', true, (made || []).map((r) => r.name));
+      } catch (e) {
+        step(again ? 'make the rooms again' : 'make rooms', false, boErr(e));
+        Object.assign(out, roomsShape(roomsRead()));
+        out.done = 'could not make rooms';
+        return out;
+      }
+      for (let i = 0; i < 10; i += 1) {
+        all = roomsRead();
+        if (all.rooms.length === names.length) break;
+        await wait(500);
+      }
+    }
+  }
+
+  // Who goes where.
+  const people = roomsPeople(all.rooms, seat);
+  const zoomRoomByName = new Map(all.rooms.map((r) => [r.name, r]));
+  const placements = [];
+  const unplaced = [];
+  const claimed = new Set();
+  for (const r of wanted) {
+    const zr = zoomRoomByName.get(r.name);
+    for (const p of r.people) {
+      const label = String((p && (p.name || p.number || p.key)) || 'someone').slice(0, 80);
+      if (!zr) { unplaced.push({ name: label, room: r.name, why: 'Zoom has no room by this name while the rooms are open' }); continue; }
+      const found = roomsFind(p || {}, people);
+      if (!found.who) { unplaced.push({ name: label, room: r.name, why: found.why }); continue; }
+      if (found.who.isHost) { unplaced.push({ name: label, room: r.name, why: 'this person is the host of the Zoom meeting' }); continue; }
+      const mark = found.who.guid || `id:${found.who.userId}`;
+      if (claimed.has(mark)) { unplaced.push({ name: label, room: r.name, why: 'the same person in Zoom matched two students' }); continue; }
+      claimed.add(mark);
+      if (p.key && found.who.guid) ROOMS_TIE.set(String(p.key), found.who.guid);
+      placements.push({ room: zr, who: found.who, label, by: found.by });
+    }
+  }
+  out.unplaced = unplaced;
+  out.placedBy = placements.map((x) => ({ name: x.label, zoomName: x.who.name, room: x.room.name, by: x.by }));
+
+  if (!wasOpen) {
+    if (!o.open) {
+      step('rooms ready, not opened', true, { rooms: names.length, people: placements.length });
+      Object.assign(out, roomsShape(roomsRead()));
+      out.done = 'ready';
+      return out;
+    }
+    const list = all.rooms.map((zr) => ({
+      roomId: zr.roomId,
+      name: zr.name,
+      attendeeList: placements.filter((x) => x.room.roomId === zr.roomId).map((x) => ({ userId: x.who.userId }))
+    }));
+    const waitSeconds = Number.isFinite(Number(o.waitSeconds)) ? Math.max(0, Math.min(120, Number(o.waitSeconds))) : 60;
+    const options = {
+      isAutoJoinRoom: !!o.autoJoin,
+      isBackToMainSessionEnabled: true,
+      waitSeconds,
+      // A student this seat could not find still picks their own room.
+      isRoomSelectionEnabled: o.selfSelect !== false
+    };
+    try {
+      await roomsWithin(client.openBreakoutRooms(list, options), ROOMS_STEP_MS);
+      step('open rooms', true, list.map((r) => `${r.name}: ${r.attendeeList.length}`));
+    } catch (e) {
+      step('open rooms', false, boErr(e));
+    }
+    await wait(1500);
+    Object.assign(out, roomsShape(roomsRead()));
+    out.done = out.open ? 'opened' : 'could not open';
+    return out;
+  }
+
+  // The rooms are open: everybody whose Zoom room is not their website room
+  // is given it, a few at a time.
+  const todo = placements.filter((x) => x.who.roomId !== x.room.roomId);
+  out.alreadyRight = placements.length - todo.length;
+  for (let i = 0; i < todo.length; i += 4) {
+    const batch = todo.slice(i, i + 4);
+    // eslint-disable-next-line no-await-in-loop
+    await Promise.all(batch.map(async (x) => {
+      const moving = !!x.who.roomId;
+      const what = `${moving ? 'move' : 'assign'} ${x.label} to ${x.room.name}`;
+      try {
+        if (moving) await roomsWithin(client.moveUserToBreakoutRoom(x.who.userId, x.room.roomId), ROOMS_STEP_MS);
+        else await roomsWithin(client.assignUserToRoom(x.who.userId, x.room.roomId), ROOMS_STEP_MS);
+        step(what, true);
+      } catch (e) {
+        step(what, false, boErr(e));
+      }
+    }));
+  }
+  Object.assign(out, roomsShape(roomsRead()));
+  out.done = steps.some((s) => !s.ok) ? 'some could not be placed' : 'matched';
   return out;
 };
 
