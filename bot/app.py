@@ -39,7 +39,7 @@ from .backend_client import BackendClient
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-BUILD = "capture-66"
+BUILD = "capture-67"
 
 # What the CIA sweep poke last did, shown on /healthz. This box is the one
 # machine always awake, so its health page is where a person reads whether
@@ -436,6 +436,50 @@ def build_app(
         return await session.client.breakout_test(
             names=names, open_seconds=int(body.get("open_seconds") or 15),
             make_cohost=(str(body["make_cohost"])[:80] if body.get("make_cohost") else None))
+
+    @app.post("/bots/{runtime_id}/rooms")
+    async def bot_rooms(runtime_id: str, body: Optional[Dict[str, Any]] = None,
+                        x_tutor_bot_secret: Optional[str] = Header(default=None)):
+        """The class's breakout rooms made to match the academy's (owner,
+        2026-12-17: "The point is the rooms on Zoom must always match the
+        rooms on the website"). action is look, set or close; set takes the
+        rooms by name, each with its people, and open, autoJoin, selfSelect
+        and waitSeconds. Setting and closing need a host or co-host seat."""
+        _check_secret(x_tutor_bot_secret)
+        try:
+            session = manager._require(runtime_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="unknown runtime_id")
+        body = body or {}
+        action = str(body.get("action") or "look")
+        if action not in ("look", "set", "close"):
+            raise HTTPException(status_code=400, detail="action is look, set or close")
+        rooms = []
+        for r in (body.get("rooms") if isinstance(body.get("rooms"), list) else [])[:50]:
+            if not isinstance(r, dict):
+                continue
+            people = []
+            for p in (r.get("people") if isinstance(r.get("people"), list) else [])[:40]:
+                if not isinstance(p, dict):
+                    continue
+                people.append({
+                    "key": str(p.get("key") or "")[:40],
+                    "name": str(p.get("name") or "")[:120],
+                    "number": str(p.get("number") or "")[:20],
+                    "userIds": [str(x)[:20] for x in (p.get("userIds") or [])
+                                if isinstance(x, (str, int))][:6],
+                })
+            rooms.append({"name": str(r.get("name") or "")[:60], "people": people})
+        clean: Dict[str, Any] = {"action": action, "rooms": rooms,
+                                 "open": bool(body.get("open")),
+                                 "autoJoin": bool(body.get("autoJoin")),
+                                 "selfSelect": body.get("selfSelect") is not False}
+        if body.get("waitSeconds") is not None:
+            try:
+                clean["waitSeconds"] = max(0, min(120, int(body["waitSeconds"])))
+            except (TypeError, ValueError):
+                pass
+        return await session.client.rooms(clean)
 
     @app.post("/bots/{runtime_id}/capture")
     async def capture_now(runtime_id: str,

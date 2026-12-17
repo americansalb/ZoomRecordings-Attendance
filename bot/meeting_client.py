@@ -233,6 +233,12 @@ class MeetingClient(ABC):
         say what role Zoom gave it. Meant for an empty test meeting."""
         return {"steps": [], "done": "not supported by this client"}
 
+    async def rooms(self, body: Optional[dict] = None) -> dict:
+        """The class's breakout rooms made to match the academy's rooms:
+        look (read only), set (and open), or close. Setting and closing
+        need a host or co-host seat."""
+        return {"steps": [], "done": "not supported by this client"}
+
     async def page_screenshot(self) -> Optional[bytes]:
         """PNG of the whole meeting page, for the console's evidence view."""
         return None
@@ -1026,6 +1032,13 @@ class ChromiumZoomClient(MeetingClient):
                  "makeCoHost": make_cohost or None}) or {}
         except Exception as e:
             return {"steps": [], "done": f"the test could not run: {str(e)[:300]}"}
+
+    async def rooms(self, body: Optional[dict] = None) -> dict:
+        try:
+            return await self._page.evaluate(
+                """async (o) => await window.zoomRooms(o)""", body or {}) or {}
+        except Exception as e:
+            return {"steps": [], "done": f"the call could not run: {str(e)[:300]}"}
 
     async def diagnostics(self) -> dict:
         """Raw SDK state, for when reported camera state is disputed."""
