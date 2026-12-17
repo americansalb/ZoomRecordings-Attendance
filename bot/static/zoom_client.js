@@ -31,7 +31,7 @@ function zoomError(prefix, e) {
 
 // Shown in diagnostics so "is the deployed bot actually running this code"
 // is answerable from the console instead of by archaeology on Render.
-const PAGE_BUILD = 'capture-67: the class breakout rooms made to match the website rooms, from a host or co-host seat';
+const PAGE_BUILD = 'capture-68: the rooms call says whom each seat sees, and can let a named student in from the waiting room';
 
 // The most tiles the gallery may put on a page. Set by Python at join from
 // BOT_GALLERY_TILES; 25 is Zoom's ceiling for any single participant. It
@@ -1109,6 +1109,7 @@ function roomsPeople(rooms, seat) {
       name: String(u.displayName || u.userName || was.name || ''),
       guid: guid || was.guid || null,
       isHost: !!(u.isHost || was.isHost),
+      hold: room ? false : !!(u.isHold || u.bHold),
       roomId: room ? room.roomId : (was.roomId || null),
       roomName: room ? room.name : (was.roomName || null),
       inRoom: room ? !!inRoom : !!was.inRoom
@@ -1165,6 +1166,25 @@ window.zoomRooms = async (opts) => {
 
   if (action === 'look') {
     Object.assign(out, roomsShape(roomsRead()));
+    // Who this seat is and whom it sees, so a person who is not found can be
+    // told apart from one who is not in the meeting or is in the waiting room.
+    try {
+      const me = client.getCurrentUser && client.getCurrentUser();
+      out.me = me ? {
+        name: String(me.displayName || me.userName || ''), hold: !!(me.isHold || me.bHold),
+        host: !!me.isHost, coHost: !!(me.isCoHost || me.bCoHost)
+      } : null;
+    } catch (e) { out.me = null; }
+    try {
+      out.roster = (client.getAttendeeslist() || []).slice(0, 80).map((u) => ({
+        name: String(u.displayName || u.userName || ''), host: !!u.isHost,
+        coHost: !!(u.isCoHost || u.bCoHost), hold: !!(u.isHold || u.bHold)
+      }));
+    } catch (e) { out.roster = null; }
+    try {
+      const info = client.getCurrentMeetingInfo && client.getCurrentMeetingInfo();
+      out.inMeeting = !!(info && info.meetingNumber);
+    } catch (e) { out.inMeeting = null; }
     try { out.myStatus = client.getUserStatus ? client.getUserStatus() : null; } catch (e) { out.myStatus = null; }
     try {
       const cur = client.getCurrentBreakoutRoom && client.getCurrentBreakoutRoom();
@@ -1264,6 +1284,16 @@ window.zoomRooms = async (opts) => {
       claimed.add(mark);
       if (p.key && found.who.guid) ROOMS_TIE.set(String(p.key), found.who.guid);
       placements.push({ room: zr, who: found.who, label, by: found.by });
+    }
+  }
+  // A named student waiting in Zoom's waiting room is let in first, only
+  // when the academy asks (admit), so they can be given their room.
+  if (o.admit) {
+    for (const x of placements.filter((y) => y.who.hold)) {
+      try {
+        await roomsWithin(client.admit(x.who.userId), ROOMS_STEP_MS);
+        step(`let ${x.label} in from the waiting room`, true);
+      } catch (e) { step(`let ${x.label} in from the waiting room`, false, boErr(e)); }
     }
   }
   out.unplaced = unplaced;

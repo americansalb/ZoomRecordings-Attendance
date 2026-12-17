@@ -39,7 +39,7 @@ from .backend_client import BackendClient
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
-BUILD = "capture-67"
+BUILD = "capture-68"
 
 # What the CIA sweep poke last did, shown on /healthz. This box is the one
 # machine always awake, so its health page is where a person reads whether
@@ -473,7 +473,8 @@ def build_app(
         clean: Dict[str, Any] = {"action": action, "rooms": rooms,
                                  "open": bool(body.get("open")),
                                  "autoJoin": bool(body.get("autoJoin")),
-                                 "selfSelect": body.get("selfSelect") is not False}
+                                 "selfSelect": body.get("selfSelect") is not False,
+                                 "admit": bool(body.get("admit"))}
         if body.get("waitSeconds") is not None:
             try:
                 clean["waitSeconds"] = max(0, min(120, int(body["waitSeconds"])))
