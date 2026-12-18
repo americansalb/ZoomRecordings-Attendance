@@ -78,6 +78,10 @@ def test_rooms_endpoint_passes_the_rooms_to_the_client():
     sent = seen[-1]
     assert sent["action"] == "set" and sent["open"] is True and sent["waitSeconds"] == 120
     assert sent["selfSelect"] is True and sent["autoJoin"] is False and sent["admit"] is False
+    assert sent["backToMain"] is True
+    # The owner's settings, as the academy sends them: nobody leaves their room or picks another.
+    c.post(f"/bots/{rid}/rooms", json={**body, "selfSelect": False, "backToMain": False})
+    assert seen[-1]["selfSelect"] is False and seen[-1]["backToMain"] is False
     assert sent["rooms"] == [{"name": "Breakout Room 1", "people": [
         {"key": "u8", "name": "Ana Ruiz", "number": "15001", "userIds": ["16778240", "x" * 20]}]}]
     assert c.post(f"/bots/{rid}/rooms", json={"action": "delete"}).status_code == 400
