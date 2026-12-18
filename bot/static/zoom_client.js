@@ -31,7 +31,7 @@ function zoomError(prefix, e) {
 
 // Shown in diagnostics so "is the deployed bot actually running this code"
 // is answerable from the console instead of by archaeology on Render.
-const PAGE_BUILD = 'capture-68: the rooms call says whom each seat sees, and can let a named student in from the waiting room';
+const PAGE_BUILD = 'capture-69: the rooms call can keep students in their rooms and stop them picking one';
 
 // The most tiles the gallery may put on a page. Set by Python at join from
 // BOT_GALLERY_TILES; 25 is Zoom's ceiling for any single participant. It
@@ -1314,9 +1314,12 @@ window.zoomRooms = async (opts) => {
     const waitSeconds = Number.isFinite(Number(o.waitSeconds)) ? Math.max(0, Math.min(120, Number(o.waitSeconds))) : 60;
     const options = {
       isAutoJoinRoom: !!o.autoJoin,
-      isBackToMainSessionEnabled: true,
+      // The owner's own Zoom settings keep students in their room (2026-12-17:
+      // "my settings made it so no one can leave BR rooms"); the academy says
+      // so with backToMain false. Left out, people may go back as before.
+      isBackToMainSessionEnabled: o.backToMain !== false,
       waitSeconds,
-      // A student this seat could not find still picks their own room.
+      // Whether people may pick a room themselves; the academy sends false.
       isRoomSelectionEnabled: o.selfSelect !== false
     };
     try {
